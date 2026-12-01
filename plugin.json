@@ -1,0 +1,17 @@
+{
+  "name": "code-review",
+  "displayName": "Code Review",
+  "description": "Multi-lens adversarial code review for local changes and GitHub pull requests, with dynamic fast/deep triage, cross-lens deduplication, and resilient review posting.",
+  "version": "2.0.0",
+  "author": {
+    "name": "dante127",
+    "url": "https://github.com/dante127"
+  },
+  "homepage": "https://github.com/dante127/code-review",
+  "repository": "https://github.com/dante127/code-review",
+  "suggestedPrompts": [
+    "Review my local working tree changes with code-review",
+    "Review GitHub PR #123 using code-review",
+    "Run a deep code-review on staged changes against the project spec"
+  ]
+}
