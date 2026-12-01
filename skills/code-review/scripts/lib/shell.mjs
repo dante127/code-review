@@ -7,8 +7,17 @@ export function log(message) {
   process.stderr.write(`[code-review] ${message}\n`);
 }
 
+function quoteWinCmdArg(arg) {
+  const str = String(arg);
+  if (str.length === 0) return '""';
+  if (!/[\s"&|<>^()%!]/.test(str)) return str;
+  return `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
 /**
  * Execute a command synchronously without invoking a shell by default.
+ * On Windows, `.cmd`/`.bat` shims cannot be spawned directly without a shell on patched Node
+ * releases (CVE-2024-27980 / EINVAL), so route only those through `cmd.exe /d /s /c`.
  * Handles Buffer stdout when `encoding: null` is passed.
  */
 export function run(cmd, args = [], opts = {}) {
@@ -22,7 +31,7 @@ export function run(cmd, args = [], opts = {}) {
     stdio,
   } = opts;
 
-  const res = spawnSync(cmd, args, {
+  const spawnOpts = {
     cwd,
     env,
     input,
@@ -31,7 +40,18 @@ export function run(cmd, args = [], opts = {}) {
     maxBuffer: 64 * 1024 * 1024,
     stdio: stdio ?? [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     windowsHide: true,
-  });
+  };
+
+  let res;
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)) {
+    const commandLine = [quoteWinCmdArg(cmd), ...args.map(quoteWinCmdArg)].join(' ');
+    res = spawnSync(env.ComSpec || process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${commandLine}"`], {
+      ...spawnOpts,
+      windowsVerbatimArguments: true,
+    });
+  } else {
+    res = spawnSync(cmd, args, spawnOpts);
+  }
 
   if (res.error) {
     if (allowFail) return { status: 1, stdout: encoding === null ? Buffer.alloc(0) : '', stderr: res.error.message, error: res.error };

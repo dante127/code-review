@@ -2,11 +2,12 @@
 name: code-review
 description: >-
   Multi-lens adversarial code review for local code (working tree, staged, commits,
-  ranges, or specific files) and GitHub pull requests, with dynamic Fast/Deep triage,
-  cross-lens deduplication, stateless incremental --since-last PR reviews, and resilient
-  GitHub posting. Use for any local code review or GitHub PR review request.
+  ranges, or specific files) and GitHub code (PRs, commits, compare URLs, branches/trees,
+  and files), with dynamic Fast/Deep triage, cross-lens deduplication, stateless
+  incremental --since-last PR reviews, resilient GitHub posting, and optional
+  delegate-skills relay execution. Use for any local or GitHub code review request.
 license: MIT
-compatibility: Requires Node 18+ and git. GitHub PR posting requires `gh` CLI authenticated or `GITHUB_TOKEN`/`GH_TOKEN`; read-only public GitHub PR reviews work without `gh`.
+compatibility: Requires Node 18+ and git. GitHub PR posting requires `gh` CLI authenticated or `GITHUB_TOKEN`/`GH_TOKEN`; read-only public GitHub reviews work without `gh`.
 metadata:
   version: 2.0.0
 ---
@@ -33,7 +34,10 @@ You are the **review orchestrator**. You coordinate deterministic preparation, d
 | Run local checks/tests as ground-truth context | Add `--run-checks` (local only, or `--allow-untrusted-exec` for PRs) |
 | Review a GitHub PR (dry-run / print only) | `node "<skill-dir>/scripts/review.mjs" prepare <pr-url-or-num> --dry-run` |
 | Review & post to a GitHub PR | `node "<skill-dir>/scripts/review.mjs" prepare <pr-url-or-num>` (then `post`) |
-| Incremental review since last `code-review` | Add `--since-last` |
+| Incremental PR review since last `code-review` | Add `--since-last` |
+| Review a GitHub commit or compare URL | `node "<skill-dir>/scripts/review.mjs" prepare https://github.com/o/r/commit/<sha>` or `.../compare/a...b` |
+| Audit a GitHub branch, subfolder, or file URL | `node "<skill-dir>/scripts/review.mjs" prepare https://github.com/o/r/tree/<ref>/<dir>` or `.../blob/<ref>/<file>` |
+| Run end-to-end via external `delegate-skills` relays | `node "<skill-dir>/scripts/review.mjs" run <target-and-flags> --main <relay> [--debate <relay>] [--post]` |
 
 ---
 
@@ -96,10 +100,29 @@ Triggered for larger diffs, multi-file contract changes, security-sensitive path
    ```bash
    node "<skill-dir>/scripts/review.mjs" render --out-dir "<outDir>"
    ```
-2. **For Local Reviews:** Read `<outDir>/report.md` and present the findings to the user with clickable `file:///` links. Ask if they want you to fix any verified blockers (never edit without permission).
-3. **For GitHub PRs (`--dry-run`):** Present the rendered summary and inline comments from `<outDir>/rendered.json` without posting.
+2. **For Local Reviews:** Read `<outDir>/report.md` and present the findings to the user with clickable `file:///` links. Ask if they want you to fix any verified blockers (never edit without permission). Then remove the temporary snapshot:
+   ```bash
+   node "<skill-dir>/scripts/review.mjs" cleanup --out-dir "<outDir>"
+   ```
+3. **For GitHub PRs (`--dry-run`):** Present the rendered summary and inline comments from `<outDir>/rendered.json` without posting, then clean up the temporary worktree:
+   ```bash
+   node "<skill-dir>/scripts/review.mjs" cleanup --out-dir "<outDir>"
+   ```
 4. **For GitHub PRs (live post):**
    ```bash
    node "<skill-dir>/scripts/review.mjs" post --out-dir "<outDir>"
    ```
-   `post` pre-validates every inline anchor via `diff.mjs`, gracefully demotes unanchorable findings to the summary body (preventing 422 errors), embeds `<!-- code-review:meta {"last_sha":"...","schema":"v2"} -->` for future `--since-last` runs, and prints the posted review URL.
+   `post` pre-validates every inline anchor via `diff.mjs`, gracefully demotes unanchorable findings to the summary body (preventing 422 errors), embeds `<!-- code-review:meta {"last_sha":"...","schema":"v2"} -->` for future `--since-last` runs, automatically cleans up the temporary worktree (unless `--keep` was passed), and prints the posted review URL. *(Note: `post` is only valid for PR targets; `/commit/`, `/compare/`, `/tree/`, and `/blob/` targets produce local `report.md` + `rendered.json` only.)*
+
+---
+
+## Optional External CLI Relay Mode (`delegate-skills`)
+
+By default, you orchestrate reviews in **Native Antigravity Mode** above with zero external CLI setup. When you want cross-vendor CLI debates via installed `delegate-skills` relays (e.g., `opencode`, `claude`, `codex`, `copilot`), use `run`:
+
+```bash
+node "<skill-dir>/scripts/review.mjs" run --local --working-tree --main opencode --debate copilot
+node "<skill-dir>/scripts/review.mjs" run https://github.com/owner/repo/pull/123 --main claude --debate codex --post
+```
+
+`run` automatically prepares the sanitized snapshot, dispatches all passes with `--read-only` (failing loudly on any `readOnlyViolation`), runs `merge` / `prepare-arbiter` / `validate` / `render` (and optional `post`), and cleans up temporary checkouts. If `--main`/`--debate` are omitted, it resolves `review-main` and `review-debate` fleet lanes from `delegate-setup`.

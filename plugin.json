@@ -1,7 +1,7 @@
 {
   "name": "code-review",
   "displayName": "Code Review",
-  "description": "Multi-lens adversarial code review for local changes and GitHub pull requests, with dynamic fast/deep triage, cross-lens deduplication, and resilient review posting.",
+  "description": "Multi-lens adversarial code review for local code and GitHub (PRs, commits, compare URLs, trees, blobs), plus PR thread shepherding and optional delegate-skills relay execution.",
   "version": "2.0.0",
   "author": {
     "name": "dante127",
@@ -12,6 +12,6 @@
   "suggestedPrompts": [
     "Review my local working tree changes with code-review",
     "Review GitHub PR #123 using code-review",
-    "Run a deep code-review on staged changes against the project spec"
+    "Use pr-shepherd to verify, fix, and resolve unresolved threads on PR #123"
   ]
 }

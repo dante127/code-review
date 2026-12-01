@@ -7,6 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 
 import { sanitizeAgentConfig, presentAgentConfig, AGENT_CONFIG_PATHS } from '../skills/code-review/scripts/lib/agent-config.mjs';
 import { prepareLocalTarget } from '../skills/code-review/scripts/lib/local.mjs';
+import { text } from '../skills/code-review/scripts/lib/shell.mjs';
 
 const REVIEW_MJS = path.resolve('skills/code-review/scripts/review.mjs');
 
@@ -156,4 +157,16 @@ test('review.mjs CLI blocks --run-checks on GitHub PR targets unless --allow-unt
   });
   assert.equal(res.status, 2);
   assert.match(res.stderr, /--allow-untrusted-exec/);
+});
+
+test('shell.mjs executes Windows .cmd scripts safely even with spaces in path and arguments', { skip: process.platform !== 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr cmd space '));
+  try {
+    const cmdPath = path.join(dir, 'echo tool.cmd');
+    fs.writeFileSync(cmdPath, '@echo off\r\necho ARG=%~1\r\n');
+    const out = text(cmdPath, ['hello world']);
+    assert.equal(out, 'ARG=hello world');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

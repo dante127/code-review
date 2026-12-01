@@ -54,10 +54,25 @@ function assertFindingShape(f, label, { requireAxis = true } = {}) {
   }
 }
 
-export function validateFindings(doc, { minConfidence = 0.5 } = {}) {
+function assertMatchingHead(docHead, expectedHead, label) {
+  if (!expectedHead || !docHead) return;
+  const actual = String(docHead).trim().toLowerCase();
+  const expected = String(expectedHead).trim().toLowerCase();
+  if (!actual || !expected) return;
+  if (actual === expected) return;
+
+  const isSha = (s) => /^[0-9a-f]{7,40}$/.test(s);
+  if (isSha(actual) && isSha(expected) && (actual.startsWith(expected) || expected.startsWith(actual))) {
+    return;
+  }
+  throw new Error(`${label}: head SHA mismatch (expected ${expectedHead}, got ${docHead})`);
+}
+
+export function validateFindings(doc, { minConfidence = 0.5, expectedHead } = {}) {
   if (!doc || doc.schema !== 'code-review.findings.v2') {
     throw new Error(`expected schema code-review.findings.v2, got ${doc?.schema}`);
   }
+  assertMatchingHead(doc.head, expectedHead, 'findings.v2');
   if (!Array.isArray(doc.findings)) throw new Error('findings.v2: findings must be an array');
 
   const seen = new Set();
@@ -78,10 +93,11 @@ export function validateFindings(doc, { minConfidence = 0.5 } = {}) {
   return { ...doc, findings: kept };
 }
 
-export function validateDebate(doc, mergedDoc, { minConfidence = 0.5 } = {}) {
+export function validateDebate(doc, mergedDoc, { minConfidence = 0.5, expectedHead } = {}) {
   if (!doc || doc.schema !== 'code-review.debate.v2') {
     throw new Error(`expected schema code-review.debate.v2, got ${doc?.schema}`);
   }
+  assertMatchingHead(doc.head, expectedHead, 'debate.v2');
   if (!Array.isArray(doc.verdicts)) throw new Error('debate.v2: verdicts must be an array');
 
   const expectedIds = new Set((mergedDoc?.findings || []).map(f => f.id));
@@ -136,10 +152,11 @@ export function validateDebate(doc, mergedDoc, { minConfidence = 0.5 } = {}) {
   };
 }
 
-export function validateFinal(doc, mergedDoc = null, debateDoc = null) {
+export function validateFinal(doc, mergedDoc = null, debateDoc = null, { expectedHead } = {}) {
   if (!doc || doc.schema !== 'code-review.final.v2') {
     throw new Error(`expected schema code-review.final.v2, got ${doc?.schema}`);
   }
+  assertMatchingHead(doc.head, expectedHead, 'final.v2');
   if (!Array.isArray(doc.findings)) throw new Error('final.v2: findings must be an array');
 
   const axisLookup = new Map();
@@ -178,7 +195,7 @@ export function validateFinal(doc, mergedDoc = null, debateDoc = null) {
 
 /** Synthesize a validated final.v2 document directly from Fast Path findings.v2 output. */
 export function finalizeFastPath(fastDoc, head) {
-  const validated = validateFindings(fastDoc, { minConfidence: 0 });
+  const validated = validateFindings(fastDoc, { minConfidence: 0, expectedHead: head });
   return validateFinal({
     schema: 'code-review.final.v2',
     head: head || validated.head || '',
@@ -189,5 +206,5 @@ export function finalizeFastPath(fastDoc, head) {
       status: 'agreed',
       debate_note: 'Fast-path single-pass review.',
     })),
-  });
+  }, null, null, { expectedHead: head });
 }

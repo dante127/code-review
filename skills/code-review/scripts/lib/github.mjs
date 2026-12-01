@@ -30,9 +30,11 @@ export function parseOrigin(url) {
 
 export function parseGithubTarget(target, originUrl) {
   const raw = String(target || '').trim();
+
   const prUrl = raw.match(/^https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/pull\/(\d+)(?:[/?#].*)?$/i);
   if (prUrl) {
     return {
+      kind: 'pr',
       host: 'github',
       origin: prUrl[1].toLowerCase(),
       owner: prUrl[2],
@@ -41,15 +43,62 @@ export function parseGithubTarget(target, originUrl) {
     };
   }
 
+  const commitUrl = raw.match(/^https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/commit\/([0-9a-f]{7,40})(?:[/?#].*)?$/i);
+  if (commitUrl) {
+    return {
+      kind: 'commit',
+      host: 'github',
+      origin: commitUrl[1].toLowerCase(),
+      owner: commitUrl[2],
+      repo: commitUrl[3],
+      sha: commitUrl[4],
+    };
+  }
+
+  const compareUrl = raw.match(/^https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/compare\/(.+?)(\.\.\.|\.\.)(.+?)(?:[?#].*)?$/i);
+  if (compareUrl) {
+    const cleanRef = (r) => decodeURIComponent(r.replace(/\/+$/, ''));
+    return {
+      kind: 'compare',
+      host: 'github',
+      origin: compareUrl[1].toLowerCase(),
+      owner: compareUrl[2],
+      repo: compareUrl[3],
+      baseRef: cleanRef(compareUrl[4]),
+      diffOp: compareUrl[5],
+      headRef: cleanRef(compareUrl[6]),
+    };
+  }
+
+  const treeOrBlobUrl = raw.match(/^https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/(tree|blob)\/(.+?)(?:[?#].*)?$/i);
+  if (treeOrBlobUrl) {
+    const kind = treeOrBlobUrl[4].toLowerCase();
+    const rawPath = decodeURIComponent(treeOrBlobUrl[5].replace(/^\/+|\/+$/g, ''));
+    const parts = rawPath.split('/').filter(Boolean);
+    if (parts.length === 0 || (kind === 'blob' && parts.length < 2)) {
+      throw new Error(`invalid GitHub /${kind}/ URL: ${raw}`);
+    }
+    return {
+      kind,
+      host: 'github',
+      origin: treeOrBlobUrl[1].toLowerCase(),
+      owner: treeOrBlobUrl[2],
+      repo: treeOrBlobUrl[3],
+      ref: parts[0],
+      subpath: parts.slice(1).join('/'),
+      rawPath,
+    };
+  }
+
   const numMatch = raw.match(/^#?(\d+)$/);
   if (numMatch) {
     if (!originUrl) throw new Error('a bare PR number needs a git origin remote in the current repo');
     const origin = parseOrigin(originUrl);
     if (!origin) throw new Error(`cannot parse git origin remote: ${originUrl}`);
-    return { ...origin, number: Number(numMatch[1]) };
+    return { kind: 'pr', ...origin, number: Number(numMatch[1]) };
   }
 
-  throw new Error(`unsupported GitHub target in Phase 1 (expected GitHub /pull/<n> URL or PR number): ${raw}`);
+  throw new Error(`unsupported GitHub target (expected /pull/<n>, /commit/<sha>, /compare/a...b, /tree/<ref>, /blob/<ref>/<path>, or PR number): ${raw}`);
 }
 
 export function projectPath(t) {
@@ -133,6 +182,68 @@ export async function githubApi(t, apiPath, { method = 'GET', body, auth, fetchI
   return respText ? JSON.parse(respText) : {};
 }
 
+function parseNextLink(linkHeader) {
+  if (!linkHeader) return null;
+  for (const part of String(linkHeader).split(',')) {
+    const m = part.match(/<([^>]+)>\s*;[^,]*\brel=["']?[^"']*\bnext\b/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/**
+ * Paginated GET helper for GitHub list endpoints (`/reviews`, `/comments`, etc.).
+ * Uses `gh api --paginate --slurp` in `gh` mode and follows `Link: rel="next"` in `fetch` mode.
+ */
+export async function githubApiPaginated(t, apiPath, { auth, fetchImpl = globalThis.fetch, maxPages = 10, maxItems = 1000 } = {}) {
+  const resolvedAuth = auth || resolveGithubAuth(t.origin);
+  const cleanPath = apiPath.replace(/^\/+/, '');
+
+  if (resolvedAuth.mode === 'gh') {
+    const ghEnv = { ...process.env, GH_HOST: t.origin };
+    const res = run(resolvedAuth.ghBin, ['api', '--method', 'GET', cleanPath, '--paginate', '--slurp'], {
+      env: ghEnv,
+      allowFail: true,
+    });
+    if (res.status !== 0) {
+      const err = new Error(`gh api GET ${cleanPath} failed: ${(res.stderr || res.stdout || '').trim()}`);
+      err.status = 500;
+      throw err;
+    }
+    const parsed = res.stdout.trim() ? JSON.parse(res.stdout) : [];
+    const items = Array.isArray(parsed) ? parsed.flat() : [];
+    return items.slice(0, maxItems);
+  }
+
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'antigravity-code-review/2.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (resolvedAuth.token) headers.Authorization = `Bearer ${resolvedAuth.token}`;
+
+  const items = [];
+  let nextUrl = `${apiBase(t.origin)}/${cleanPath}`;
+  for (let page = 0; page < maxPages && nextUrl && items.length < maxItems; page++) {
+    const resp = await fetchImpl(nextUrl, { method: 'GET', headers });
+    const respText = await resp.text();
+    if (!resp.ok) {
+      const err = new Error(`GitHub API GET ${cleanPath} failed (${resp.status}): ${respText.slice(0, 500)}`);
+      err.status = resp.status;
+      err.body = respText;
+      throw err;
+    }
+    const pageData = respText ? JSON.parse(respText) : [];
+    if (Array.isArray(pageData)) items.push(...pageData);
+    else if (pageData) items.push(pageData);
+
+    const linkHeader = typeof resp.headers?.get === 'function' ? resp.headers.get('link') : resp.headers?.link;
+    nextUrl = parseNextLink(linkHeader);
+  }
+
+  return items.slice(0, maxItems);
+}
+
 // ---------- stateless metadata marker parsing (--since-last) ----------
 
 /**
@@ -181,12 +292,12 @@ export async function fetchPRContext(t, opts = {}) {
   const fetchImpl = opts.fetchImpl;
 
   const pr = await githubApi(t, `repos/${repo}/pulls/${t.number}`, { auth, fetchImpl });
-  const reviews = await githubApi(t, `repos/${repo}/pulls/${t.number}/reviews?per_page=100`, { auth, fetchImpl });
-  const reviewComments = await githubApi(t, `repos/${repo}/pulls/${t.number}/comments?per_page=100`, { auth, fetchImpl });
+  const reviews = await githubApiPaginated(t, `repos/${repo}/pulls/${t.number}/reviews?per_page=100`, { auth, fetchImpl });
+  const reviewComments = await githubApiPaginated(t, `repos/${repo}/pulls/${t.number}/comments?per_page=100`, { auth, fetchImpl });
 
   let issueComments = [];
   try {
-    issueComments = await githubApi(t, `repos/${repo}/issues/${t.number}/comments?per_page=100`, { auth, fetchImpl });
+    issueComments = await githubApiPaginated(t, `repos/${repo}/issues/${t.number}/comments?per_page=100`, { auth, fetchImpl });
   } catch {
     issueComments = [];
   }
@@ -276,16 +387,10 @@ export function findOrCloneRepo(target, { repoDir } = {}) {
   return cacheDir;
 }
 
-export function makePrWorktree(cloneDir, pr) {
-  run('git', ['-C', cloneDir, 'fetch', '--quiet', 'origin', pr.fetchRef]);
-  run('git', ['-C', cloneDir, 'fetch', '--quiet', 'origin', pr.baseRef]);
+const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-  const headCheck = run('git', ['-C', cloneDir, 'cat-file', '-e', `${pr.head}^{commit}`], { allowFail: true });
-  if (headCheck.status !== 0) {
-    throw new Error(`fetched ${pr.fetchRef}, but PR head ${pr.head} is missing (head may have moved)`);
-  }
-
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-review-pr-'));
+export function makeWorktreeAtRef(cloneDir, commitOrRef, prefix = 'code-review-gh-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   fs.rmSync(dir, { recursive: true, force: true });
   const noHooks = fs.mkdtempSync(path.join(os.tmpdir(), 'code-review-nohooks-'));
   try {
@@ -293,7 +398,7 @@ export function makePrWorktree(cloneDir, pr) {
       '-C', cloneDir,
       '-c', `core.hooksPath=${noHooks}`,
       '-c', 'core.fsmonitor=false',
-      'worktree', 'add', '--detach', '--quiet', dir, pr.head,
+      'worktree', 'add', '--detach', '--quiet', dir, commitOrRef,
     ]);
   } finally {
     fs.rmSync(noHooks, { recursive: true, force: true });
@@ -303,6 +408,203 @@ export function makePrWorktree(cloneDir, pr) {
     run('git', ['-C', cloneDir, 'worktree', 'remove', '--force', dir], { allowFail: true });
   };
   return { dir, cleanup, sanitize: () => sanitizeAgentConfig(dir, { protect: cloneDir }) };
+}
+
+export function makePrWorktree(cloneDir, pr) {
+  run('git', ['-C', cloneDir, 'fetch', '--quiet', 'origin', pr.fetchRef]);
+  run('git', ['-C', cloneDir, 'fetch', '--quiet', 'origin', pr.baseRef]);
+
+  const headCheck = run('git', ['-C', cloneDir, 'cat-file', '-e', `${pr.head}^{commit}`], { allowFail: true });
+  if (headCheck.status !== 0) {
+    throw new Error(`fetched ${pr.fetchRef}, but PR head ${pr.head} is missing (head may have moved)`);
+  }
+
+  return makeWorktreeAtRef(cloneDir, pr.head, 'code-review-pr-');
+}
+
+function resolveRefCommit(cloneDir, ref) {
+  const candidates = [`origin/${ref}`, ref];
+  for (const c of candidates) {
+    const r = run('git', ['-C', cloneDir, 'rev-parse', '--verify', `${c}^{commit}`], { allowFail: true });
+    if (r.status === 0) return r.stdout.trim();
+  }
+  run('git', ['-C', cloneDir, 'fetch', '--quiet', 'origin', ref], { allowFail: true });
+  for (const c of candidates) {
+    const r = run('git', ['-C', cloneDir, 'rev-parse', '--verify', `${c}^{commit}`], { allowFail: true });
+    if (r.status === 0) return r.stdout.trim();
+  }
+  const fetchHead = run('git', ['-C', cloneDir, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}'], { allowFail: true });
+  if (fetchHead.status === 0) return fetchHead.stdout.trim();
+  throw new Error(`cannot resolve Git ref or commit: ${ref}`);
+}
+
+/**
+ * Resolve slash-containing branch/tag names in `/tree/<rawPath>` or `/blob/<rawPath>`.
+ */
+export function resolveTreeOrBlobRef(cloneDir, target) {
+  const parts = String(target.rawPath || '').split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return { ref: target.ref, subpath: target.subpath || '' };
+  }
+  const lsRemote = run('git', ['-C', cloneDir, 'ls-remote', '--heads', '--tags', 'origin'], { allowFail: true });
+  const remoteRefs = new Set();
+  if (lsRemote.status === 0) {
+    for (const line of String(lsRemote.stdout || '').split('\n')) {
+      const m = line.match(/refs\/(?:heads|tags)\/(.+)$/);
+      if (m) remoteRefs.add(m[1].trim().replace(/\^\{\}$/, ''));
+    }
+  }
+  const maxRefParts = target.kind === 'blob' ? parts.length - 1 : parts.length;
+  for (let k = maxRefParts; k >= 1; k--) {
+    const cand = parts.slice(0, k).join('/');
+    if (remoteRefs.has(cand)) {
+      return { ref: cand, subpath: parts.slice(k).join('/') };
+    }
+  }
+  return { ref: target.ref, subpath: target.subpath || '' };
+}
+
+function collectScopedFileStats(worktreeDir, subpath) {
+  const resolvedRoot = fs.realpathSync(worktreeDir);
+  const absTarget = subpath ? path.resolve(resolvedRoot, ...subpath.split('/')) : resolvedRoot;
+  if (!fs.existsSync(absTarget)) {
+    throw new Error(`target path not found at ref: ${subpath || '.'}`);
+  }
+  const realTarget = fs.realpathSync(absTarget);
+  const relCheck = path.relative(resolvedRoot, realTarget);
+  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+    throw new Error(`target path escapes repository root: ${subpath}`);
+  }
+
+  const fileStats = [];
+  const addFile = (absFile) => {
+    const rel = path.relative(resolvedRoot, absFile).replace(/\\/g, '/');
+    let lineCount = 0;
+    try {
+      const content = fs.readFileSync(absFile, 'utf8');
+      lineCount = content ? content.split('\n').length : 0;
+    } catch {
+      lineCount = 0;
+    }
+    fileStats.push({ path: rel, added: lineCount, deleted: 0, binary: false });
+  };
+
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      if (entry.isSymbolicLink()) continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(abs);
+      else if (entry.isFile()) addFile(abs);
+    }
+  };
+
+  const st = fs.statSync(realTarget);
+  if (st.isFile()) addFile(realTarget);
+  else if (st.isDirectory()) walk(realTarget);
+
+  if (fileStats.length === 0) {
+    throw new Error(`no readable files matched at ${subpath || '.'}`);
+  }
+  return fileStats;
+}
+
+/**
+ * Prepare a sanitized disposable worktree for non-PR GitHub targets:
+ * `commit`, `compare`, `tree`, and `blob`.
+ */
+export function prepareNonPrGithubTarget(cloneDir, target) {
+  if (target.kind === 'commit') {
+    const sha = resolveRefCommit(cloneDir, target.sha);
+    const parent = run('git', ['-C', cloneDir, 'rev-parse', '--verify', `${sha}^`], { allowFail: true });
+    const baseSha = parent.status === 0 ? parent.stdout.trim() : EMPTY_TREE_SHA;
+    const wt = makeWorktreeAtRef(cloneDir, sha, 'code-review-commit-');
+    try {
+      const diffRange = `${baseSha}..${sha}`;
+      const diff = text('git', ['-C', wt.dir, 'diff', diffRange]);
+      const title = text('git', ['-C', wt.dir, 'log', '-1', '--format=%s', sha], { allowFail: true }) || sha.slice(0, 12);
+      const body = text('git', ['-C', wt.dir, 'log', '-1', '--format=%b', sha], { allowFail: true }) || '';
+      wt.sanitize();
+      return {
+        targetKind: 'diff',
+        dir: wt.dir,
+        repoRoot: cloneDir,
+        baseRef: baseSha.slice(0, 12),
+        baseSha,
+        head: sha,
+        headRef: sha.slice(0, 12),
+        diffCmd: `git diff ${diffRange}`,
+        diff,
+        title,
+        body,
+        targetDesc: `GitHub commit ${projectPath(target)}@${sha.slice(0, 12)}`,
+        cleanup: wt.cleanup,
+      };
+    } catch (err) {
+      wt.cleanup();
+      throw err;
+    }
+  }
+
+  if (target.kind === 'compare') {
+    const baseSha = resolveRefCommit(cloneDir, target.baseRef);
+    const headSha = resolveRefCommit(cloneDir, target.headRef);
+    const wt = makeWorktreeAtRef(cloneDir, headSha, 'code-review-compare-');
+    try {
+      const diffRange = `${baseSha}${target.diffOp}${headSha}`;
+      const diff = text('git', ['-C', wt.dir, 'diff', diffRange]);
+      wt.sanitize();
+      return {
+        targetKind: 'diff',
+        dir: wt.dir,
+        repoRoot: cloneDir,
+        baseRef: target.baseRef,
+        baseSha,
+        head: headSha,
+        headRef: target.headRef,
+        diffCmd: `git diff ${diffRange}`,
+        diff,
+        title: `Compare ${target.baseRef}${target.diffOp}${target.headRef}`,
+        body: '',
+        targetDesc: `GitHub compare ${projectPath(target)} (${target.baseRef}${target.diffOp}${target.headRef})`,
+        cleanup: wt.cleanup,
+      };
+    } catch (err) {
+      wt.cleanup();
+      throw err;
+    }
+  }
+
+  if (target.kind === 'tree' || target.kind === 'blob') {
+    const { ref, subpath } = resolveTreeOrBlobRef(cloneDir, target);
+    const headSha = resolveRefCommit(cloneDir, ref);
+    const wt = makeWorktreeAtRef(cloneDir, headSha, `code-review-${target.kind}-`);
+    try {
+      wt.sanitize();
+      const fileStats = collectScopedFileStats(wt.dir, subpath);
+      return {
+        targetKind: 'files',
+        dir: wt.dir,
+        repoRoot: cloneDir,
+        baseRef: ref,
+        baseSha: headSha,
+        head: headSha,
+        headRef: ref,
+        diffCmd: 'none (direct file audit — read the listed target files directly)',
+        diff: '',
+        fileStats,
+        title: `${target.kind === 'blob' ? 'File' : 'Tree'} audit ${ref}${subpath ? `/${subpath}` : ''}`,
+        body: '',
+        targetDesc: `GitHub ${target.kind} ${projectPath(target)}@${ref}${subpath ? `/${subpath}` : ''}`,
+        cleanup: wt.cleanup,
+      };
+    } catch (err) {
+      wt.cleanup();
+      throw err;
+    }
+  }
+
+  throw new Error(`unsupported non-PR GitHub target kind: ${target.kind}`);
 }
 
 /**

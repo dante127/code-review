@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import { diffLineMap, anchor } from '../skills/code-review/scripts/lib/diff.mjs';
 import { renderInline, renderGithubBody, renderLocalReport } from '../skills/code-review/scripts/lib/render.mjs';
-import { validateDebate, validateFinal } from '../skills/code-review/scripts/lib/validate.mjs';
+import { validateFindings, validateDebate, validateFinal } from '../skills/code-review/scripts/lib/validate.mjs';
 
 test('diffLineMap handles CRLF diffs and anchor validates exact, snapped, gap, and unanchorable lines', () => {
   const crlfDiff = [
@@ -140,4 +144,96 @@ test('validateDebate downgrades bare refutations and validateFinal forbids conte
       evidence: 'e',
     }],
   }), /cannot be contested/);
+});
+
+test('validateFindings, validateDebate, and validateFinal enforce expectedHead matching (full and short SHA)', () => {
+  const fullSha = 'a1b2c3d4e5f678901234567890abcdef12345678';
+  const shortSha = 'A1B2C3D';
+  const wrongSha = 'deadbeef9999999';
+
+  const okFindings = validateFindings({
+    schema: 'code-review.findings.v2',
+    head: shortSha,
+    findings: [],
+  }, { expectedHead: fullSha });
+  assert.equal(okFindings.head, shortSha);
+
+  assert.throws(() => validateFindings({
+    schema: 'code-review.findings.v2',
+    head: wrongSha,
+    findings: [],
+  }, { expectedHead: fullSha }), /head SHA mismatch/);
+
+  const okDebate = validateDebate({
+    schema: 'code-review.debate.v2',
+    head: fullSha,
+    verdicts: [],
+    new_findings: [],
+  }, { findings: [] }, { expectedHead: shortSha });
+  assert.equal(okDebate.head, fullSha);
+
+  assert.throws(() => validateDebate({
+    schema: 'code-review.debate.v2',
+    head: wrongSha,
+    verdicts: [],
+    new_findings: [],
+  }, { findings: [] }, { expectedHead: fullSha }), /head SHA mismatch/);
+
+  assert.throws(() => validateFinal({
+    schema: 'code-review.final.v2',
+    head: wrongSha,
+    summary: 'x',
+    findings: [],
+  }, null, null, { expectedHead: fullSha }), /head SHA mismatch/);
+
+  const okFinal = validateFinal({
+    schema: 'code-review.final.v2',
+    head: shortSha,
+    summary: 'clean',
+    findings: [],
+  }, null, null, { expectedHead: fullSha });
+  assert.equal(okFinal.head, shortSha);
+});
+
+test('review.mjs validate CLI enforces context.head for matching and mismatched final.json', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-validate-cli-'));
+  const reviewMjs = path.resolve('skills/code-review/scripts/review.mjs');
+  const fullSha = 'a1b2c3d4e5f678901234567890abcdef12345678';
+  try {
+    fs.writeFileSync(path.join(outDir, 'context.json'), JSON.stringify({
+      schema: 'code-review.context.v2',
+      head: fullSha,
+    }));
+    const validFile = path.join(outDir, 'final-ok.json');
+    fs.writeFileSync(validFile, JSON.stringify({
+      schema: 'code-review.final.v2',
+      head: 'a1b2c3d',
+      summary: 'Clean.',
+      findings: [],
+    }));
+    const okRes = spawnSync('node', [reviewMjs, 'validate', '--out-dir', outDir, '--final', validFile], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(okRes.status, 0, okRes.stderr);
+    const parsed = JSON.parse(okRes.stdout);
+    assert.equal(parsed.findingCount, 0);
+    assert.equal(fs.existsSync(path.join(outDir, 'final.validated.json')), true);
+
+    const badFile = path.join(outDir, 'final-bad.json');
+    fs.writeFileSync(badFile, JSON.stringify({
+      schema: 'code-review.final.v2',
+      head: 'deadbeef000000',
+      summary: 'Stale.',
+      findings: [],
+    }));
+    const badRes = spawnSync('node', [reviewMjs, 'validate', '--out-dir', outDir, '--final', badFile], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.notEqual(badRes.status, 0);
+    assert.match(badRes.stderr, /head SHA mismatch/);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 });
